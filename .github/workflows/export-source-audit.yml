@@ -1,6 +1,9 @@
 name: Temporary source export for audit
 
 on:
+  push:
+    paths:
+      - ".github/workflows/export-source-audit.yml"
   workflow_dispatch:
 
 permissions:
