@@ -1,14 +1,10 @@
 name: Temporary source export for audit
 
 on:
-  push:
-    paths:
-      - ".github/workflows/export-source-audit.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: write
 
 jobs:
   export:
@@ -19,32 +15,34 @@ jobs:
         with:
           lfs: true
 
-      - name: Export source-only files from the archive
+      - name: Export source-only files and redact credentials
         shell: bash
         run: |
           python3 - <<'PY'
-          import os
+          import re
           import tarfile
           from pathlib import PurePosixPath, Path
 
           archive = Path("archive-2026-12-26T155753Z.tar.gz")
           output = Path("source-export")
-          allowed = {
-              ".lua", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm",
-              ".css", ".scss", ".json", ".sql", ".md", ".txt", ".xml",
-              ".yml", ".yaml", ".toml", ".cfg", ".conf"
-          }
+          allowed = {".lua", ".js", ".ts", ".html", ".htm", ".css", ".scss", ".sql", ".xml"}
           excluded_dirs = {
               ".git", "node_modules", "cache", "server-cache", "server-cache-priv",
               "citizen", "stream", "streaming", "assets", "asset", "dist", "build"
           }
           excluded_names = {
-              "server.cfg", "txadmin.cfg", ".env", ".env.local", ".env.production",
-              "id_rsa", "id_ed25519", "authorized_keys"
+              "server.cfg", "txadmin.cfg", ".env", "id_rsa", "id_ed25519",
+              "authorized_keys", "config.lua", "secrets.lua"
           }
-          copied = 0
-          skipped = 0
+          secret_patterns = [
+              (re.compile(r'(?i)(sv_licenseKey\\s+)[^\\s]+'), r'\\1[REDACTED]'),
+              (re.compile(r'(?i)(steam_webApiKey\\s+)[^\\s]+'), r'\\1[REDACTED]'),
+              (re.compile(r'(?i)((?:password|passwd|pwd|token|secret|api[_-]?key)\\s*[:=]\\s*)["\\']?[^"\\'\\s,;]+'), r'\\1[REDACTED]'),
+              (re.compile(r'(?i)(mysql://[^:/\\s]+:)[^@\\s]+(@)'), r'\\1[REDACTED]\\2'),
+              (re.compile(r'(?i)(mysql_connection_string\\s+["\\'])[^"\\']+'), r'\\1[REDACTED]'),
+          ]
 
+          copied = skipped = 0
           if not archive.is_file():
               raise SystemExit("LFS archive is missing after checkout.")
 
@@ -54,7 +52,7 @@ jobs:
                       continue
                   rel = PurePosixPath(member.name)
                   parts = [p for p in rel.parts if p not in ("", ".", "/")]
-                  if not parts or any(p in ("..",) for p in parts):
+                  if not parts or any(p == ".." for p in parts):
                       skipped += 1
                       continue
                   if any(p.lower() in excluded_dirs for p in parts):
@@ -62,29 +60,32 @@ jobs:
                       continue
                   name = parts[-1]
                   lower = name.lower()
-                  suffix = PurePosixPath(lower).suffix
                   if lower in excluded_names or lower.startswith(".env"):
                       skipped += 1
                       continue
-                  if suffix not in allowed:
-                      skipped += 1
-                      continue
-                  # Keep only text-like source/config files; omit unusually large files.
-                  if member.size > 5 * 1024 * 1024:
+                  if PurePosixPath(lower).suffix not in allowed or member.size > 5 * 1024 * 1024:
                       skipped += 1
                       continue
                   source = tf.extractfile(member)
                   if source is None:
                       skipped += 1
                       continue
+                  data = source.read()
+                  try:
+                      text = data.decode("utf-8")
+                  except UnicodeDecodeError:
+                      skipped += 1
+                      continue
+                  for pattern, replacement in secret_patterns:
+                      text = pattern.sub(replacement, text)
                   target = output.joinpath(*parts)
                   target.parent.mkdir(parents=True, exist_ok=True)
-                  target.write_bytes(source.read())
+                  target.write_text(text, encoding="utf-8")
                   copied += 1
 
           if copied == 0:
               raise SystemExit("No source files were found in the archive.")
-          print(f"Exported {copied} source/config text files; skipped {skipped} non-source or excluded files.")
+          print(f"Exported {copied} source files; skipped {skipped} binary, large, or excluded files.")
           PY
 
       - name: Package export
@@ -96,4 +97,4 @@ jobs:
           name: source-audit-export
           path: source-audit-export.zip
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
