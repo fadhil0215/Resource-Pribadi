@@ -1,0 +1,99 @@
+name: Temporary source export for audit
+
+on:
+  push:
+    paths:
+      - ".github/workflows/export-source-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and Git LFS files
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Export source-only files from the archive
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import tarfile
+          from pathlib import PurePosixPath, Path
+
+          archive = Path("archive-2026-12-26T155753Z.tar.gz")
+          output = Path("source-export")
+          allowed = {
+              ".lua", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm",
+              ".css", ".scss", ".json", ".sql", ".md", ".txt", ".xml",
+              ".yml", ".yaml", ".toml", ".cfg", ".conf"
+          }
+          excluded_dirs = {
+              ".git", "node_modules", "cache", "server-cache", "server-cache-priv",
+              "citizen", "stream", "streaming", "assets", "asset", "dist", "build"
+          }
+          excluded_names = {
+              "server.cfg", "txadmin.cfg", ".env", ".env.local", ".env.production",
+              "id_rsa", "id_ed25519", "authorized_keys"
+          }
+          copied = 0
+          skipped = 0
+
+          if not archive.is_file():
+              raise SystemExit("LFS archive is missing after checkout.")
+
+          with tarfile.open(archive, "r:gz") as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  rel = PurePosixPath(member.name)
+                  parts = [p for p in rel.parts if p not in ("", ".", "/")]
+                  if not parts or any(p in ("..",) for p in parts):
+                      skipped += 1
+                      continue
+                  if any(p.lower() in excluded_dirs for p in parts):
+                      skipped += 1
+                      continue
+                  name = parts[-1]
+                  lower = name.lower()
+                  suffix = PurePosixPath(lower).suffix
+                  if lower in excluded_names or lower.startswith(".env"):
+                      skipped += 1
+                      continue
+                  if suffix not in allowed:
+                      skipped += 1
+                      continue
+                  # Keep only text-like source/config files; omit unusually large files.
+                  if member.size > 5 * 1024 * 1024:
+                      skipped += 1
+                      continue
+                  source = tf.extractfile(member)
+                  if source is None:
+                      skipped += 1
+                      continue
+                  target = output.joinpath(*parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(source.read())
+                  copied += 1
+
+          if copied == 0:
+              raise SystemExit("No source files were found in the archive.")
+          print(f"Exported {copied} source/config text files; skipped {skipped} non-source or excluded files.")
+          PY
+
+      - name: Package export
+        run: zip -qr source-audit-export.zip source-export
+
+      - name: Upload temporary audit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-audit-export
+          path: source-audit-export.zip
+          if-no-files-found: error
+          retention-days: 2
